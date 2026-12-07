@@ -593,6 +593,84 @@ $reframeworkDinput8Games = @("2246340", "2852190", "3764200", "3357650", "205497
 $reframeworkDinput8Url    = "https://github.com/madoiscool/lt_api_links/releases/download/reframework/dinput8.dll"
 $reframeworkDinput8Sha256 = "1DFE37DEDE668B5A969833DDFB2BBC933C83074E86FB03D46015690ADF8A29F3"
 
+# Games whose activation only works in English. Installed in any other language they
+# show "does not have access to the installed language", so we switch the game's
+# language in Steam to English and let Steam download it.
+$englishOnlyGames = @("1222680")
+
+function Get-LtAcfLanguage {
+    param([string]$Text, [string]$Block)
+    $m = [regex]::Match($Text, '"' + $Block + '"\s*\{([^{}]*)\}')
+    if (-not $m.Success) { return $null }
+    $lang = [regex]::Match($m.Groups[1].Value, '"language"\s+"([^"]*)"')
+    if ($lang.Success) { return $lang.Groups[1].Value }
+    return $null
+}
+
+function Set-LtSteamGameEnglish {
+    # Returns $true when the game is already installed in English, $false when we
+    # switched it and Steam still has to download the English files.
+    param([string]$AppID, [string]$ManifestPath, [string]$SteamRoot)
+    $text = [System.IO.File]::ReadAllText($ManifestPath)
+    $installed = Get-LtAcfLanguage -Text $text -Block 'MountedConfig'
+    $chosen = Get-LtAcfLanguage -Text $text -Block 'UserConfig'
+    if (-not $installed) { $installed = $chosen }
+    if (-not $installed) {
+        $installed = (Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -Name 'Language' -ErrorAction SilentlyContinue).Language
+    }
+    if ($installed -ieq 'english') {
+        Write-Host "    [+] Game language in Steam is English." -ForegroundColor Green
+        return $true
+    }
+    if ($chosen -ieq 'english') {
+        Write-Host "    [*] Steam is already set to English for this game but hasn't finished downloading it." -ForegroundColor Yellow
+        if (Get-Process -Name "steam" -ErrorAction SilentlyContinue) {
+            try { Start-Process "steam://validate/$AppID" } catch { }
+        }
+        return $false
+    }
+
+    Write-Host "    [*] Game is in '$installed'. Switching it to English in Steam..." -ForegroundColor Cyan
+    Stop-LtSteam -SteamRoot $SteamRoot
+    $text = [System.IO.File]::ReadAllText($ManifestPath)
+    $user = [regex]::Match($text, '("UserConfig"\s*\{)([^{}]*)(\})')
+    if ($user.Success) {
+        $body = $user.Groups[2].Value
+        if ($body -match '"language"\s+"[^"]*"') {
+            $body = [regex]::Replace($body, '"language"(\s+)"[^"]*"', '"language"$1"english"')
+        }
+        else {
+            $body = $body.TrimEnd("`t") + "`t`t`"language`"`t`t`"english`"`n`t"
+        }
+        $text = $text.Substring(0, $user.Index) + $user.Groups[1].Value + $body + $user.Groups[3].Value + $text.Substring($user.Index + $user.Length)
+    }
+    else {
+        $end = $text.LastIndexOf('}')
+        $text = $text.Substring(0, $end) + "`t`"UserConfig`"`n`t{`n`t`t`"language`"`t`t`"english`"`n`t}`n" + $text.Substring($end)
+    }
+    try {
+        [System.IO.File]::WriteAllText($ManifestPath, $text, (New-Object System.Text.UTF8Encoding $false))
+    }
+    catch {
+        Write-Host "    [-] Couldn't change the language: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "    [!] In Steam: right-click the game > Properties > General > Language > English." -ForegroundColor Yellow
+        try { Start-Process -FilePath (Join-Path $SteamRoot "steam.exe") } catch { }
+        return $false
+    }
+    Write-Host "    [+] Set the game to English in Steam." -ForegroundColor Green
+    try {
+        Start-Process -FilePath (Join-Path $SteamRoot "steam.exe")
+        for ($i = 0; $i -lt 20 -and -not (Get-Process -Name "steam" -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
+        Start-Sleep -Seconds 15
+        Start-Process "steam://validate/$AppID"
+        Write-Host "    [+] Asked Steam to fetch the English files." -ForegroundColor Green
+    }
+    catch {
+        Write-Host "    [!] Start Steam and let the game update before running this again." -ForegroundColor Yellow
+    }
+    return $false
+}
+
 function Get-LtReframeworkDll {
     # Return a local path to the verified dinput8.dll, downloading it once into a
     # cache under LOCALAPPDATA and re-using it after. Returns $null on any failure.
@@ -1269,6 +1347,10 @@ if ($gameInstalled) {
         Write-Host "`n[*] Placing REFramework dinput8.dll..." -ForegroundColor Cyan
         Ensure-LtReframeworkDll -InstallDir $installDir -Url $reframeworkDinput8Url -Sha256 $reframeworkDinput8Sha256
     }
+    if ($englishOnlyGames -contains $AppID -and $manifestPath -and (Test-Path -LiteralPath $manifestPath)) {
+        Write-Host "`n[*] Checking the game language in Steam..." -ForegroundColor Cyan
+        $languageSwitchPending = -not (Set-LtSteamGameEnglish -AppID $AppID -ManifestPath $manifestPath -SteamRoot $steamPath)
+    }
 }
 else {
     if (-not $isUnreleased) {
@@ -1458,6 +1540,9 @@ Once OpenSteamTool is active, start the validation again.
 
 # 5. Gate check - stop if something is wrong
 $issues = @()
+if ($languageSwitchPending) {
+    $issues += "This game only works in English, so Steam is switching it to English now. Let Steam finish downloading the game, then run the validation again."
+}
 if (-not $gameInstalled) {
     if ($isUnreleased) {
         $meta = $unreleasedGames[$AppID]
