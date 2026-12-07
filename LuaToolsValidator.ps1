@@ -26,7 +26,7 @@ if ((-not $LuaToolsInstallOnly) -and (-not $AppID -or [string]::IsNullOrWhiteSpa
 # by the manifest pin in the lua, and the downgrade needs Steam to be able to
 # write app state, so they never get the read-only flag: with it set the download
 # fails as DISK WRITE ERROR. Keep in sync with $versionLockedGames in Devuvo.ps1.
-$versionLockedAppIds = @('3405690', '3751950')
+$versionLockedAppIds = @('3405690')
 function Get-SteamPath {
     foreach ($k in @('HKCU:\Software\Valve\Steam',
                      'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam',
