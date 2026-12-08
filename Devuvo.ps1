@@ -1392,14 +1392,35 @@ if ($updateBlocked) {
 else {
     Write-Host "`n    [-] Windows Update is NOT blocked. Attempting to disable it automatically..." -ForegroundColor Yellow
     try {
-        # Stop the service if running
-        if ($wuauserv -and $wuauserv.Status -ne "Stopped") {
-            Stop-Service -Name "wuauserv" -Force -ErrorAction Stop
-            Write-Host "    [+] Stopped wuauserv service." -ForegroundColor Green
-        }
-        # Disable startup
         Set-Service -Name "wuauserv" -StartupType Disabled -ErrorAction Stop
         Write-Host "    [+] Disabled wuauserv startup." -ForegroundColor Green
+
+        $svc = Get-Service -Name "wuauserv" -ErrorAction SilentlyContinue
+        if ($svc -and $svc.Status -ne "Stopped") {
+            if ($svc.Status -ne "StopPending") {
+                try { $svc.Stop() } catch {}
+            }
+            try { $svc.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(20)) } catch {}
+            $svc.Refresh()
+            if ($svc.Status -ne "Stopped") {
+                Write-Host "    [~] Windows Update is busy, forcing it to stop..." -ForegroundColor Yellow
+                $wuPid = (Get-CimInstance Win32_Service -Filter "Name='wuauserv'" -ErrorAction SilentlyContinue).ProcessId
+                if ($wuPid) {
+                    $sharedWith = @(Get-CimInstance Win32_Service -Filter "ProcessId=$wuPid" -ErrorAction SilentlyContinue).Count
+                    if ($sharedWith -le 1) {
+                        Stop-Process -Id $wuPid -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                try { $svc.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(10)) } catch {}
+                $svc.Refresh()
+            }
+            if ($svc.Status -eq "Stopped") {
+                Write-Host "    [+] Stopped wuauserv service." -ForegroundColor Green
+            }
+            else {
+                Write-Host "    [~] wuauserv is still finishing ($($svc.Status)). It is disabled and stays off after a restart." -ForegroundColor Yellow
+            }
+        }
         $updateBlocked = $true
         $reportData.WindowsUpdateBlocked = $true
         Write-Host "    [+] Windows Update is now BLOCKED." -ForegroundColor Green
