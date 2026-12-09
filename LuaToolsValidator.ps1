@@ -121,13 +121,57 @@ if ($LuaToolsLockOnly) {
 }
 
 $ErrorActionPreference = "Continue"
-$tempRoot = Join-Path $env:TEMP "LuaToolsValidator"
-$downloadsRoot = Join-Path ([Environment]::GetFolderPath("UserProfile")) "Downloads"
-$installRoot = Join-Path $downloadsRoot "LuaToolsValidator"
+function Get-WritableDir {
+    param([string[]]$Candidates)
+    foreach ($dir in $Candidates) {
+        if ([string]::IsNullOrWhiteSpace($dir) -or $dir -match '~\d') { continue }
+        try {
+            New-Item -ItemType Directory -Force -Path $dir -ErrorAction Stop | Out-Null
+            $probe = Join-Path $dir ".lt_write_test"
+            [IO.File]::WriteAllText($probe, "ok")
+            Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+            return $dir
+        }
+        catch { }
+    }
+    return $null
+}
+
+function Get-DownloadsFolder {
+    try {
+        $p = (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders" -ErrorAction Stop).'{374DE290-123F-4565-9164-39C4925E467B}'
+        if ($p) { return [Environment]::ExpandEnvironmentVariables($p) }
+    }
+    catch { }
+    return $null
+}
+
+$userHome = [Environment]::GetFolderPath("UserProfile")
+$localApp = [Environment]::GetFolderPath("LocalApplicationData")
+$sysDrive = if ($env:SystemDrive) { $env:SystemDrive } else { "C:" }
+
+$tempRoot = Get-WritableDir @(
+    (Join-Path $localApp "Temp\LuaToolsValidator"),
+    (Join-Path $env:TEMP "LuaToolsValidator"),
+    (Join-Path $localApp "LuaToolsValidator\tmp"),
+    (Join-Path $sysDrive "LuaTools\tmp")
+)
+$downloadsFolder = Get-DownloadsFolder
+$installRoot = Get-WritableDir @(
+    $(if ($downloadsFolder) { Join-Path $downloadsFolder "LuaToolsValidator" }),
+    (Join-Path $userHome "Downloads\LuaToolsValidator"),
+    (Join-Path $localApp "LuaToolsValidator\app"),
+    (Join-Path $sysDrive "LuaTools\LuaToolsValidator")
+)
+if (-not $tempRoot -or -not $installRoot) {
+    Write-Host "[-] Could not find a folder this account can write to." -ForegroundColor Red
+    Write-Host "    Run PowerShell as Administrator and try again." -ForegroundColor Yellow
+    Write-Host "Press any key to exit..."
+    $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+    exit 1
+}
 $exePath = Join-Path $installRoot "LuaToolsValidator.exe"
 $downloadPath = Join-Path $tempRoot "LuaToolsValidator.latest.exe"
-New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
-New-Item -ItemType Directory -Force -Path $installRoot | Out-Null
 
 # Update the tag on each new release.
 $validatorTag = "v1.0.1"
@@ -193,7 +237,7 @@ catch {
 
 Copy-Item -LiteralPath $downloadPath -Destination $exePath -Force
 Remove-Item -LiteralPath $downloadPath -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath (Join-Path $env:TEMP "LuaToolsValidator\LuaToolsValidator.exe") -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $tempRoot "LuaToolsValidator.exe") -Force -ErrorAction SilentlyContinue
 
 Write-Host "[+] LuaTools Validator is updated." -ForegroundColor Green
 Unblock-File -LiteralPath $exePath -ErrorAction SilentlyContinue
@@ -217,7 +261,7 @@ function Test-DotNet10DesktopRuntime {
 function Install-DotNet10FromMicrosoft {
     $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") { "arm64" } else { "x64" }
     $url = "https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-$arch.exe"
-    $installer = Join-Path $env:TEMP "windowsdesktop-runtime-10-win-$arch.exe"
+    $installer = Join-Path $tempRoot "windowsdesktop-runtime-10-win-$arch.exe"
     Write-Host "[*] Downloading .NET 10 Desktop Runtime from Microsoft..." -ForegroundColor Cyan
     Write-Host "    $url" -ForegroundColor DarkGray
     $ProgressPreference = "SilentlyContinue"
