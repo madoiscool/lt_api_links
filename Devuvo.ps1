@@ -2384,6 +2384,40 @@ function Get-PrimaryGpuInfo {
     }
 }
 
+# Read-only: does any Steam config still have LaunchOptions for this AppID?
+function Test-SteamLaunchOptionsForApp {
+    param([string]$SteamPath, [string]$TargetAppID)
+    if ([string]::IsNullOrWhiteSpace($SteamPath) -or [string]::IsNullOrWhiteSpace($TargetAppID)) { return $true }
+    $userdataPath = Join-Path $SteamPath "userdata"
+    if (-not (Test-Path -LiteralPath $userdataPath)) { return $false }
+    $userDirs = @(Get-ChildItem -LiteralPath $userdataPath -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d+$' -and $_.Name -ne '0' })
+    foreach ($userDir in $userDirs) {
+        foreach ($configName in @("localconfig.vdf", "sharedconfig.vdf")) {
+            $vdfPath = Join-Path $userDir.FullName "config\$configName"
+            if (-not (Test-Path -LiteralPath $vdfPath)) { continue }
+            try {
+                $vdfContent = Get-Content -LiteralPath $vdfPath -Raw -Encoding UTF8
+                $blockOpen = [regex]::Match($vdfContent, '"' + [regex]::Escape($TargetAppID) + '"\s*\{')
+                if (-not $blockOpen.Success) { continue }
+                $startIdx = $blockOpen.Index + $blockOpen.Length
+                $depth = 1
+                $i = $startIdx
+                while ($i -lt $vdfContent.Length -and $depth -gt 0) {
+                    $c = $vdfContent[$i]
+                    if ($c -eq '{') { $depth++ }
+                    elseif ($c -eq '}') { $depth-- }
+                    $i++
+                }
+                if ($i - 1 -le $startIdx) { continue }
+                $blockBody = $vdfContent.Substring($startIdx, $i - 1 - $startIdx)
+                if ([regex]::IsMatch($blockBody, '(?m)^[\t ]*"LaunchOptions"[\t ]+"(?:[^"\\]|\\.)*"')) { return $true }
+            }
+            catch { return $true }
+        }
+    }
+    return $false
+}
+
 function Remove-SteamLaunchOptionsForApp {
     param(
         [string]$SteamPath,
@@ -3083,6 +3117,12 @@ elseif ($isUnreleased) {
     Write-Host "`n[*] Skipping Steam launch options/restart for unreleased game AppID $AppID." -ForegroundColor DarkGray
     Write-Host "[*] Checking for old Steam LaunchOptions written by older validators..." -ForegroundColor Cyan
     Remove-SteamLaunchOptionsForApp -SteamPath $steamPath -TargetAppID $AppID
+}
+elseif ($ostActive -and -not $isForceGbe -and $steamPath -and $env:TOKEERDRM_APP -eq '1' -and
+        -not (Test-SteamLaunchOptionsForApp -SteamPath $steamPath -TargetAppID $AppID)) {
+    # Inside TokeerDRM with nothing to clear: the app applies the ticket and starts
+    # the game itself, so Steam doesn't need closing and reopening here.
+    Write-Host "`n[+] No custom launch options for AppID $AppID, Steam stays open." -ForegroundColor DarkGray
 }
 elseif ($ostActive -and -not $isForceGbe -and $steamPath) {
     # OpenSteamTool/registry method: the game launches normally, no tokeer_launcher
