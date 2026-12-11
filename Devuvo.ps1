@@ -2654,6 +2654,7 @@ Write-Host "`n[*] Uploading report to give report code..." -ForegroundColor Cyan
 
 $jsonReport = [ordered]@{
     generated               = [long]([System.DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+    client                  = $(if ($env:TOKEERDRM_APP -eq '1') { 'tokeerdrm' } else { 'other' })
     appid                   = $reportData.AppID
     game_name               = $reportData.GameName
     installed               = $reportData.Installed
