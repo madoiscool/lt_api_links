@@ -249,9 +249,9 @@ if ($listOk) {
     Write-Host ""
     Write-Host "[*] Checking the game folder against Steam's file list ($($expected.Count) entries)..." -ForegroundColor Cyan
     $keepDinput = "$KeepDinput8" -eq '1'
-    # Saves live under many names: userdata\<id>\<appid>\..., remote, Profiles,
-    # SaveGames, steam_saves, autosave.dat, slot1.sl2 ...
-    $saveDir = '(?i)(^|\\)(userdata|remote|profiles?|[^\\]*save[^\\]*)(\\|$)|\.(sav|save|sl2|es3|savegame)$'
+    # Saves: anything inside a save folder (userdata, remote, Saves, SaveGames,
+    # steam_saves ...) or a file that is clearly a save (slot1.sl2, autosave.dat).
+    $saveDir = '(?i)(^|\\)(userdata|remote|(steam_|game_?|game )?(save|saves|saved|savegame|savegames|savedata|save_data|savefiles|saved games))\\|\.(sav|save|sl2|es3|savegame)$|(^|\\)(auto)?save[\w \-]*\.(dat|bin|json)$'
     $foreign = New-Object System.Collections.Generic.List[string]
     foreach ($full in [System.IO.Directory]::EnumerateFiles($installDir, '*', [System.IO.SearchOption]::AllDirectories)) {
         $rel = $full.Substring($installDir.Length + 1)
@@ -285,7 +285,7 @@ if ($listOk) {
         $dirs = @([System.IO.Directory]::EnumerateDirectories($installDir, '*', [System.IO.SearchOption]::AllDirectories)) | Sort-Object { $_.Length } -Descending
         foreach ($d in $dirs) {
             $relDir = $d.Substring($installDir.Length + 1)
-            if ($expected.ContainsKey($relDir) -or $relDir -match $saveDir) { continue }
+            if ($expected.ContainsKey($relDir) -or "$relDir\" -match $saveDir) { continue }
             try {
                 if (-not [System.IO.Directory]::EnumerateFileSystemEntries($d).GetEnumerator().MoveNext()) { [System.IO.Directory]::Delete($d) }
             }
