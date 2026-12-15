@@ -24,6 +24,20 @@ Write-Host "---------------------" -ForegroundColor Cyan
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Stop-Clean "Run PowerShell as administrator (right-click it, Run as administrator), then paste the command again." }
 
+try {
+    if (-not ('LtConsole' -as [type])) {
+        Add-Type -Name LtConsole -Namespace '' -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int h);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr h, out uint m);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr h, uint m);
+'@ -ErrorAction Stop
+    }
+    $hIn = [LtConsole]::GetStdHandle(-10)
+    $ltConMode = 0
+    if ([LtConsole]::GetConsoleMode($hIn, [ref]$ltConMode)) { [void][LtConsole]::SetConsoleMode($hIn, (($ltConMode -band (-bnot 0x40)) -bor 0x80)) }
+}
+catch {}
+
 $AppID = "$AppID".Trim()
 if ($AppID -notmatch '^\d{1,10}$') { Stop-Clean "No game was given. Copy the whole command from your ticket." }
 
@@ -235,7 +249,9 @@ if ($listOk) {
     Write-Host ""
     Write-Host "[*] Checking the game folder against Steam's file list ($($expected.Count) entries)..." -ForegroundColor Cyan
     $keepDinput = "$KeepDinput8" -eq '1'
-    $saveDir = '(?i)(^|\\)(save|saves|savegame|savegames|savedata|saved)(\\|$)'
+    # Saves live under many names: userdata\<id>\<appid>\..., remote, Profiles,
+    # SaveGames, steam_saves, autosave.dat, slot1.sl2 ...
+    $saveDir = '(?i)(^|\\)(userdata|remote|profiles?|[^\\]*save[^\\]*)(\\|$)|\.(sav|save|sl2|es3|savegame)$'
     $foreign = New-Object System.Collections.Generic.List[string]
     foreach ($full in [System.IO.Directory]::EnumerateFiles($installDir, '*', [System.IO.SearchOption]::AllDirectories)) {
         $rel = $full.Substring($installDir.Length + 1)
@@ -293,18 +309,68 @@ else {
 # --- Steam puts the original files back --------------------------------------
 Write-Host ""
 Write-Host "[*] Asking Steam to verify the game and download the original files..." -ForegroundColor Cyan
-try { Start-Process "steam://validate/$AppID" } catch { Stop-Clean "Couldn't start Steam's file check. In Steam: right-click the game, Properties, Installed Files, Verify integrity of game files." }
+Write-Host "    Don't click inside this window while it runs." -ForegroundColor DarkGray
 
 function Get-StateFlags {
     $m = [regex]::Match((Get-Content -LiteralPath $acf -Raw -ErrorAction SilentlyContinue), '"StateFlags"\s*"(\d+)"')
     if ($m.Success) { return [int64]$m.Groups[1].Value } else { return -1 }
 }
+function Get-Updating {
+    try { return [int](Get-ItemProperty -Path "HKCU:\Software\Valve\Steam\Apps\$AppID" -ErrorAction Stop).Updating } catch { return -1 }
+}
 $busy = 2 -bor 32 -bor 128 -bor 256 -bor 512 -bor 1024 -bor 65536 -bor 131072 -bor 262144 -bor 524288 -bor 1048576 -bor 2097152 -bor 4194304
 
+$contentLog = Join-Path $steamPath 'logs\content_log.txt'
+$logPos = 0
+if (Test-Path -LiteralPath $contentLog) { $logPos = (Get-Item -LiteralPath $contentLog).Length }
+function Read-NewLogLines {
+    if (-not (Test-Path -LiteralPath $contentLog)) { return @() }
+    try {
+        $fs = [IO.File]::Open($contentLog, 'Open', 'Read', 'ReadWrite,Delete')
+        try {
+            if ($fs.Length -lt $script:logPos) { $script:logPos = 0 }
+            if ($fs.Length -eq $script:logPos) { return @() }
+            [void]$fs.Seek($script:logPos, 'Begin')
+            $buf = New-Object byte[] ($fs.Length - $script:logPos)
+            $n = $fs.Read($buf, 0, $buf.Length)
+            $script:logPos += $n
+            $text = [Text.Encoding]::UTF8.GetString($buf, 0, $n)
+            return @($text -split "`r?`n" | Where-Object { $_ -match "AppID $AppID " })
+        }
+        finally { $fs.Dispose() }
+    }
+    catch { return @() }
+}
+
+$acfBefore = (Get-Item -LiteralPath $acf).LastWriteTimeUtc
+try { Start-Process "steam://validate/$AppID" } catch { Stop-Clean "Couldn't start Steam's file check. In Steam: right-click the game, Properties, Installed Files, Verify integrity of game files." }
+
 $started = $false
-$deadline = (Get-Date).AddSeconds(120)
+$done = $false
+$result = $null
+$sawBusy = $false
+$startBy = (Get-Date).AddSeconds(120)
+$deadline = (Get-Date).AddMinutes(90)
 while ((Get-Date) -lt $deadline) {
-    if (((Get-StateFlags) -band $busy) -ne 0) { $started = $true; break }
+    foreach ($line in (Read-NewLogLines)) {
+        if ($line -match 'Running Update|Verifying|Update Running|Update Queued') { $started = $true }
+        if ($line -match 'scheduler finished.*\(result ([^,]+)') { $started = $true; $done = $true; $result = $Matches[1].Trim() }
+        elseif ($started -and $line -match 'App update changed : None') { $done = $true }
+    }
+    if ($done) { break }
+
+    $f = Get-StateFlags
+    $u = Get-Updating
+    if ($u -eq 1 -or ($f -ge 0 -and ($f -band $busy) -ne 0)) { $started = $true; $sawBusy = $true }
+    $acfNow = (Get-Item -LiteralPath $acf -ErrorAction SilentlyContinue).LastWriteTimeUtc
+    $idle = $u -ne 1 -and $f -ge 0 -and ($f -band 4) -ne 0 -and ($f -band $busy) -eq 0
+    if ($idle -and ($sawBusy -or ($acfNow -and $acfNow -gt $acfBefore))) { $started = $true; $done = $true; break }
+
+    if (-not $started -and (Get-Date) -gt $startBy) { break }
+    if (-not $saidChecking -and $started) {
+        Write-Host "[*] Steam is checking the files. Leave this window open until it's done..." -ForegroundColor Cyan
+        $saidChecking = $true
+    }
     Start-Sleep -Seconds 2
 }
 
@@ -312,21 +378,15 @@ if (-not $started) {
     Write-Host "[!] Steam didn't start the check by itself. Do it in Steam:" -ForegroundColor Yellow
     Write-Host "    right-click the game, Properties, Installed Files, Verify integrity of game files." -ForegroundColor Yellow
 }
+elseif (-not $done) {
+    Write-Host "[!] Steam is still busy. Let it finish before starting the game." -ForegroundColor Yellow
+}
+elseif ($result -and $result -ne 'No Error') {
+    Write-Host "[!] Steam finished the check with an error: $result" -ForegroundColor Yellow
+    Write-Host "    Look at the game's page in Steam. If it shows an error, send a screenshot of it in your ticket." -ForegroundColor Yellow
+}
 else {
-    Write-Host "[*] Steam is checking the files. Leave this window open until it's done..." -ForegroundColor Cyan
-    $deadline = (Get-Date).AddMinutes(90)
-    $done = $false
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Seconds 5
-        $f = Get-StateFlags
-        if ($f -ge 0 -and ($f -band 4) -ne 0 -and ($f -band $busy) -eq 0) { $done = $true; break }
-    }
-    if ($done) {
-        Write-Host "[+] Steam finished. The game files are back to the originals." -ForegroundColor Green
-    }
-    else {
-        Write-Host "[!] Steam is still busy. Let it finish before starting the game." -ForegroundColor Yellow
-    }
+    Write-Host "[+] Steam finished. The game files are back to the originals." -ForegroundColor Green
 }
 
 Write-Host ""
