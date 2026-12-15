@@ -110,8 +110,8 @@ function Get-DepotKey([string]$Depot) {
 }
 
 function Read-ManifestFiles([string]$Path, [string]$KeyHex) {
-    # Relative path -> isDir for every entry of a depot manifest. Chunk lists
-    # are skipped by length. Encrypted names are decrypted with the depot key.
+    # Relative path -> entry (Dir, Size, Sha, Flags) for every file of a depot
+    # manifest. Encrypted names are decrypted with the depot key.
     try { $b = [System.IO.File]::ReadAllBytes($Path) } catch { return $null }
     if ($b.Length -gt 4 -and $b[0] -eq 0x50 -and $b[1] -eq 0x4B) {
         try {
@@ -154,7 +154,7 @@ function Read-ManifestFiles([string]$Path, [string]$KeyHex) {
                 $mStart = $i; $mEnd = $i + [int]$n; $i = $mEnd
                 if ($magic -ne 0x71F617D0 -or $field -ne 1) { continue }
 
-                $name = $null; $flags = [uint64]0
+                $name = $null; $flags = [uint64]0; $size = [uint64]0; $sha = $null
                 $j = $mStart
                 while ($j -lt $mEnd) {
                     $k = [uint64]0; $sh = 0
@@ -163,19 +163,21 @@ function Read-ManifestFiles([string]$Path, [string]$KeyHex) {
                     if ($w2 -eq 0) {
                         $v = [uint64]0; $sh = 0
                         do { $c = $b[$j]; $j++; $v = $v -bor ([uint64]($c -band 0x7F) -shl $sh); $sh += 7 } while ($c -ge 0x80)
-                        if ($f2 -eq 3) { $flags = $v }
+                        if ($f2 -eq 2) { $size = $v }
+                        elseif ($f2 -eq 3) { $flags = $v }
                     }
                     elseif ($w2 -eq 2) {
                         $n2 = [uint64]0; $sh = 0
                         do { $c = $b[$j]; $j++; $n2 = $n2 -bor ([uint64]($c -band 0x7F) -shl $sh); $sh += 7 } while ($c -ge 0x80)
                         if ($f2 -eq 1) { $name = [System.Text.Encoding]::UTF8.GetString($b, $j, [int]$n2) }
+                        elseif ($f2 -eq 5 -and $n2 -eq 20) { $sha = [BitConverter]::ToString($b, $j, 20).Replace('-', '') }
                         $j += [int]$n2
                     }
                     elseif ($w2 -eq 1) { $j += 8 }
                     elseif ($w2 -eq 5) { $j += 4 }
                     else { break }
                 }
-                if ($name) { $raw.Add([pscustomobject]@{ Name = $name; Dir = (($flags -band 64) -ne 0) }) }
+                if ($name) { $raw.Add([pscustomobject]@{ Name = $name; Dir = (($flags -band 64) -ne 0); Size = $size; Sha = $sha; Flags = $flags }) }
             }
         }
         $pos = $end
@@ -189,7 +191,7 @@ function Read-ManifestFiles([string]$Path, [string]$KeyHex) {
         $aes = [System.Security.Cryptography.Aes]::Create()
         $aes.Key = $keyBytes
     }
-    $files = New-Object 'System.Collections.Generic.Dictionary[string,bool]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $files = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
     try {
         foreach ($r in $raw) {
             $name = $r.Name
@@ -201,7 +203,7 @@ function Read-ManifestFiles([string]$Path, [string]$KeyHex) {
                 $plain = $aes.CreateDecryptor().TransformFinalBlock($enc, 16, $enc.Length - 16)
                 $name = [System.Text.Encoding]::UTF8.GetString($plain).TrimEnd([char]0)
             }
-            $files[$name.Replace('/', '\').Trim('\')] = $r.Dir
+            $files[$name.Replace('/', '\').Trim('\')] = $r
         }
     }
     catch { return $null }
@@ -216,7 +218,7 @@ $manifestDirs = @(
     (Join-Path $gameLib 'steamapps\depotcache'),
     (Join-Path $env:LOCALAPPDATA "LuaTools\manifest-vault\$AppID")
 )
-$expected = New-Object 'System.Collections.Generic.Dictionary[string,bool]' ([System.StringComparer]::OrdinalIgnoreCase)
+$expected = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
 $listOk = $depots.Count -gt 0
 foreach ($depot in $depots.Keys) {
     $file = $null
@@ -253,20 +255,53 @@ if ($listOk) {
     # steam_saves ...) or a file that is clearly a save (slot1.sl2, autosave.dat).
     $saveDir = '(?i)(^|\\)(userdata|remote|(steam_|game_?|game )?(save|saves|saved|savegame|savegames|savedata|save_data|savefiles|saved games))\\|\.(sav|save|sl2|es3|savegame)$|(^|\\)(auto)?save[\w \-]*\.(dat|bin|json)$'
     $foreign = New-Object System.Collections.Generic.List[string]
+    $changed = New-Object System.Collections.Generic.List[string]
+    $sha1 = [System.Security.Cryptography.SHA1]::Create()
+    $gameFiles = 0
     foreach ($full in [System.IO.Directory]::EnumerateFiles($installDir, '*', [System.IO.SearchOption]::AllDirectories)) {
         $rel = $full.Substring($installDir.Length + 1)
-        if ($expected.ContainsKey($rel)) { continue }
         if ($rel -match $saveDir) { continue }
+        if ($expected.ContainsKey($rel)) {
+            $e = $expected[$rel]
+            if ($e.Dir) { continue }
+            $gameFiles++
+            $code = $rel -match '(?i)\.(exe|dll|so|bin|asi)$'
+            # Config files the game writes to itself (settings) are left alone.
+            if ((($e.Flags -band 3) -ne 0) -and -not $code) { continue }
+            try {
+                $len = (New-Object System.IO.FileInfo($full)).Length
+                if ([uint64]$len -ne $e.Size) { $changed.Add($rel); continue }
+                if ($e.Sha -and $len -gt 0 -and ($code -or $len -le 64MB)) {
+                    $fs = [System.IO.File]::Open($full, 'Open', 'Read', 'ReadWrite')
+                    try { $h = [BitConverter]::ToString($sha1.ComputeHash($fs)).Replace('-', '') } finally { $fs.Dispose() }
+                    if ($h -ne $e.Sha) { $changed.Add($rel) }
+                }
+            }
+            catch {}
+            continue
+        }
         if ($keepDinput -and ($rel -ieq 'dinput8.dll' -or $rel -match '(?i)^reframework(\\|$)' -or $rel -match '(?i)framework_log\.txt$')) { continue }
         $foreign.Add($rel)
     }
+    $sha1.Dispose()
+
+    if ($changed.Count -gt 0) {
+        if ($changed.Count -gt [Math]::Max(50, [int]($gameFiles / 4))) {
+            Write-Host "[!] $($changed.Count) game files don't match Steam's list, so the game is probably mid-update. Leaving them for Steam's check." -ForegroundColor Yellow
+        }
+        else {
+            Write-Host "[*] $($changed.Count) game file(s) were changed, Steam will download the originals:" -ForegroundColor Yellow
+            foreach ($rel in ($changed | Select-Object -First 30)) { Write-Host "    - $rel" -ForegroundColor DarkGray }
+            foreach ($rel in $changed) { $foreign.Add($rel) }
+        }
+    }
 
     if ($foreign.Count -eq 0) {
-        Write-Host "[+] No extra files in the game folder." -ForegroundColor Green
+        Write-Host "[+] No extra or changed files in the game folder." -ForegroundColor Green
     }
     else {
         $backup = Join-Path $env:LOCALAPPDATA ("LuaTools\removed\$AppID\" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-        Write-Host "[*] Removing $($foreign.Count) file(s) that aren't part of the game:" -ForegroundColor Yellow
+        Write-Host "[*] Moving $($foreign.Count) file(s) out of the game folder:" -ForegroundColor Yellow
         $failed = New-Object System.Collections.Generic.List[string]
         $shown = 0
         foreach ($rel in $foreign) {
@@ -285,7 +320,7 @@ if ($listOk) {
         $dirs = @([System.IO.Directory]::EnumerateDirectories($installDir, '*', [System.IO.SearchOption]::AllDirectories)) | Sort-Object { $_.Length } -Descending
         foreach ($d in $dirs) {
             $relDir = $d.Substring($installDir.Length + 1)
-            if ($expected.ContainsKey($relDir) -or "$relDir\" -match $saveDir) { continue }
+            if (($expected.ContainsKey($relDir) -and $expected[$relDir].Dir) -or "$relDir\" -match $saveDir) { continue }
             try {
                 if (-not [System.IO.Directory]::EnumerateFileSystemEntries($d).GetEnumerator().MoveNext()) { [System.IO.Directory]::Delete($d) }
             }
