@@ -72,7 +72,7 @@ foreach ($lib in $libraries) {
 }
 if (-not $acf) { Stop-Clean "This game isn't installed in Steam on this PC." }
 
-$acfText = Get-Content -LiteralPath $acf -Raw
+$acfText = Get-Content -LiteralPath $acf -Raw -Encoding UTF8
 $dirName = [regex]::Match($acfText, '"installdir"\s*"([^"]+)"').Groups[1].Value
 $gameName = [regex]::Match($acfText, '"name"\s*"([^"]+)"').Groups[1].Value
 $installDir = Join-Path $gameLib "steamapps\common\$dirName"
@@ -245,7 +245,7 @@ if ($running.Count -gt 0) {
     Start-Sleep -Seconds 3
 }
 
-# Size first, then SHA-1 for exes, dlls and anything up to 64 MB. Config files
+# Size for everything, SHA-1 only for exes, dlls and small files. Config files
 # the game writes to itself (settings) are left alone.
 function Test-FileChanged([string]$Full, [string]$Rel, $E) {
     $code = $Rel -match '(?i)\.(exe|dll|so|bin|asi)$'
@@ -253,7 +253,7 @@ function Test-FileChanged([string]$Full, [string]$Rel, $E) {
     try {
         $len = (New-Object System.IO.FileInfo($Full)).Length
         if ([uint64]$len -ne $E.Size) { return $true }
-        if ($E.Sha -and $len -gt 0 -and ($code -or $len -le 64MB)) {
+        if ($E.Sha -and $len -gt 0 -and ($code -or $len -le 256KB)) {
             $sha1 = [System.Security.Cryptography.SHA1]::Create()
             $fs = [System.IO.File]::Open($Full, 'Open', 'Read', 'ReadWrite')
             try { $h = [BitConverter]::ToString($sha1.ComputeHash($fs)).Replace('-', '') } finally { $fs.Dispose(); $sha1.Dispose() }
@@ -276,7 +276,16 @@ if ($listOk) {
     $foreign = New-Object System.Collections.Generic.List[string]
     $changed = New-Object System.Collections.Generic.List[string]
     $gameFiles = 0
+    $seen = 0
+    $total = $expected.Count
+    $tick = [Diagnostics.Stopwatch]::StartNew()
     foreach ($full in [System.IO.Directory]::EnumerateFiles($installDir, '*', [System.IO.SearchOption]::AllDirectories)) {
+        $seen++
+        if ($tick.ElapsedMilliseconds -ge 1000) {
+            $pct = if ($total -gt 0) { [Math]::Min(99, [int](100 * $seen / $total)) } else { 0 }
+            Write-Host -NoNewline ("`r    $seen of about $total files checked ($pct%)   ")
+            $tick.Restart()
+        }
         $rel = $full.Substring($installDir.Length + 1)
         if ($rel -match $saveDir) { continue }
         if ($expected.ContainsKey($rel)) {
@@ -289,6 +298,7 @@ if ($listOk) {
         if ($keepDinput -and ($rel -ieq 'dinput8.dll' -or $rel -match '(?i)^reframework(\\|$)' -or $rel -match '(?i)framework_log\.txt$')) { continue }
         $foreign.Add($rel)
     }
+    Write-Host -NoNewline ("`r" + (' ' * 60) + "`r")
 
     if ($changed.Count -gt 0) {
         if ($changed.Count -gt [Math]::Max(50, [int]($gameFiles / 4))) {
