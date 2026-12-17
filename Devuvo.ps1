@@ -584,14 +584,15 @@ function Invoke-LtSteamReset {
 }
 
 # RE Engine + Denuvo titles need REFramework's dinput8.dll in the game folder or
-# they crash on new-game. The one dll below is the newest REFramework build and
-# covers every one of these games (it detects the game at runtime), so we drop
-# that single file rather than a per-game one. We place it here so the user never
-# has to copy it by hand: without it they place it themselves, then launch the
-# game outside the app, and the save carry-over never runs.
-$reframeworkDinput8Games = @("2246340", "2852190", "3764200", "3357650", "2054970", "3500390", "2638890")
-$reframeworkDinput8Url    = "https://github.com/madoiscool/lt_api_links/releases/download/reframework/dinput8.dll"
+# they crash on new-game. Every game uses the shared dll below unless it has its
+# own entry in $reframeworkDinput8PerGame (appid = sha256 of that game's dll, and
+# the file uploaded to R2 as reframework/<appid>/dinput8.dll). Without this the
+# user copies it by hand, launches outside the app, and the save carry-over never runs.
+$reframeworkDinput8Games  = @("2246340", "2852190", "3764200", "3357650", "2054970", "3500390", "2638890")
 $reframeworkDinput8Sha256 = "1DFE37DEDE668B5A969833DDFB2BBC933C83074E86FB03D46015690ADF8A29F3"
+$reframeworkDinput8PerGame = @{}
+$reframeworkDinput8Github = "https://github.com/madoiscool/lt_api_links/releases/download/reframework/dinput8.dll"
+$reframeworkMissing = $false
 
 # Games whose activation only works in English. Installed in any other language they
 # show "does not have access to the installed language", so we switch the game's
@@ -672,64 +673,107 @@ function Set-LtSteamGameEnglish {
 }
 
 function Get-LtReframeworkDll {
-    # Return a local path to the verified dinput8.dll, downloading it once into a
-    # cache under LOCALAPPDATA and re-using it after. Returns $null on any failure.
-    param([string]$Url, [string]$Sha256)
+    # Local path to the verified dll for this game, cached per sha256 under
+    # LOCALAPPDATA. Tries luastools.xyz (R2) first, GitHub only for the shared dll.
+    # Returns $null on any failure.
+    param([string]$AppID, [string]$Sha256)
     $cacheDir = Join-Path $env:LOCALAPPDATA "LuaTools\reframework"
-    $cached   = Join-Path $cacheDir "dinput8.dll"
-    try {
-        if (Test-Path -LiteralPath $cached) {
-            $have = (Get-FileHash -LiteralPath $cached -Algorithm SHA256).Hash
-            if ($have -eq $Sha256) { return $cached }
+    $cached   = Join-Path $cacheDir "$Sha256.dll"
+    foreach ($c in @($cached, (Join-Path $cacheDir "dinput8.dll"))) {
+        try {
+            if ((Test-Path -LiteralPath $c) -and (Get-FileHash -LiteralPath $c -Algorithm SHA256).Hash -eq $Sha256) {
+                return $c
+            }
         }
+        catch { }
     }
-    catch { }
+    $urls = @("https://luastools.xyz/app/reframework/$AppID/dinput8.dll")
+    if ($Sha256 -eq $reframeworkDinput8Sha256) { $urls += $reframeworkDinput8Github }
     try {
         if (-not (Test-Path -LiteralPath $cacheDir)) {
             New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
         }
+    }
+    catch { return $null }
+    Write-Host "    [*] Downloading REFramework dinput8.dll (about 23 MB)..." -ForegroundColor Cyan
+    foreach ($url in $urls) {
         $tmp = Join-Path $cacheDir ("dl_" + [guid]::NewGuid().ToString("N") + ".tmp")
-        $old = $ProgressPreference; $ProgressPreference = "SilentlyContinue"
         try {
-            Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $tmp -TimeoutSec 180 -ErrorAction Stop
+            $old = $ProgressPreference; $ProgressPreference = "SilentlyContinue"
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp -TimeoutSec 300 -ErrorAction Stop
+            }
+            finally { $ProgressPreference = $old }
+            if ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash -eq $Sha256) {
+                Move-Item -LiteralPath $tmp -Destination $cached -Force
+                return $cached
+            }
         }
-        finally { $ProgressPreference = $old }
-        $dl = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
-        if ($dl -ne $Sha256) {
-            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-            return $null
+        catch { }
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        Write-Host "    [!] Download from $(([uri]$url).Host) failed." -ForegroundColor Yellow
+    }
+    return $null
+}
+
+function Clear-LtCompatFlags {
+    # Compatibility ticks (Run as administrator, Windows 7/8 mode) on the game's exes
+    # or on steam.exe. When UAC asks for another account's password, Run as
+    # administrator starts the game as that other account and it can't see Steam
+    # ("Failed to initialize SteamAPI"). Every account's registry is checked, since
+    # this script runs elevated and may be running as a different account than Steam.
+    param([string[]]$Paths)
+    $sub = 'Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers'
+    $keys = @("Registry::HKEY_LOCAL_MACHINE\$sub")
+    $keys += Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue |
+        Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } |
+        ForEach-Object { "Registry::$($_.Name)\$sub" }
+    $removed = @()
+    foreach ($k in $keys) {
+        $item = Get-Item -LiteralPath $k -ErrorAction SilentlyContinue
+        if (-not $item) { continue }
+        foreach ($name in $item.Property) {
+            $hit = $Paths | Where-Object {
+                $_ -and ($name.Equals($_, [System.StringComparison]::OrdinalIgnoreCase) -or
+                         $name.StartsWith($_.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase))
+            }
+            if (-not $hit) { continue }
+            try {
+                Remove-ItemProperty -LiteralPath $k -Name $name -ErrorAction Stop
+                $removed += (Split-Path $name -Leaf)
+            }
+            catch { }
         }
-        Move-Item -LiteralPath $tmp -Destination $cached -Force
-        return $cached
     }
-    catch {
-        return $null
-    }
+    return ,@($removed | Select-Object -Unique)
 }
 
 function Ensure-LtReframeworkDll {
-    # Drop the universal REFramework dinput8.dll into the game folder, but only when
-    # it isn't already there. If the folder already has a dinput8.dll we leave it
-    # and skip the download entirely, so the 23 MB file is only fetched when it is
-    # actually missing. Best effort: never throws.
-    param([string]$InstallDir, [string]$Url, [string]$Sha256)
-    if (-not $InstallDir -or -not (Test-Path -LiteralPath $InstallDir)) { return }
+    # Drop REFramework's dinput8.dll into the game folder when it isn't already
+    # there. An existing dinput8.dll is left alone and nothing is downloaded.
+    # Returns $false only when the dll is missing and could not be placed.
+    param([string]$InstallDir, [string]$AppID)
+    if (-not $InstallDir -or -not (Test-Path -LiteralPath $InstallDir)) { return $true }
     $target = Join-Path $InstallDir "dinput8.dll"
     if (Test-Path -LiteralPath $target) {
         Write-Host "    [+] dinput8.dll is already in the game folder; leaving it as is." -ForegroundColor Green
-        return
+        return $true
     }
-    $src = Get-LtReframeworkDll -Url $Url -Sha256 $Sha256
+    $sha = $reframeworkDinput8Sha256
+    if ($reframeworkDinput8PerGame.ContainsKey($AppID)) { $sha = $reframeworkDinput8PerGame[$AppID] }
+    $src = Get-LtReframeworkDll -AppID $AppID -Sha256 $sha
     if (-not $src) {
-        Write-Host "    [!] Could not fetch REFramework dinput8.dll; the game may crash until it is placed." -ForegroundColor Yellow
-        return
+        Write-Host "    [!] Could not download REFramework dinput8.dll." -ForegroundColor Red
+        return $false
     }
     try {
         Copy-Item -LiteralPath $src -Destination $target -Force -ErrorAction Stop
         Write-Host "    [+] Placed REFramework dinput8.dll into the game folder." -ForegroundColor Green
+        return $true
     }
     catch {
-        Write-Host "    [!] Could not place REFramework dinput8.dll: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host "    [!] Could not place REFramework dinput8.dll: $($_.Exception.Message)" -ForegroundColor Red
+        return $false
     }
 }
 
@@ -1343,9 +1387,18 @@ $gameInstalled = $installDir -and (Test-Path $installDir)
 if ($gameInstalled) {
     Write-Host "[+] Found Game: $gameName" -ForegroundColor Green
     Write-Host "[+] Install Directory: $installDir" -ForegroundColor Green
+    try {
+        $compatPaths = @($installDir)
+        if ($steamPath) { $compatPaths += (Join-Path $steamPath 'steam.exe') }
+        $compat = Clear-LtCompatFlags -Paths $compatPaths
+        if ($compat.Count -gt 0) {
+            Write-Host "[+] Turned off 'Run as administrator' / compatibility mode on: $($compat -join ', ')" -ForegroundColor Green
+        }
+    }
+    catch { }
     if ($reframeworkDinput8Games -contains $AppID) {
         Write-Host "`n[*] Placing REFramework dinput8.dll..." -ForegroundColor Cyan
-        Ensure-LtReframeworkDll -InstallDir $installDir -Url $reframeworkDinput8Url -Sha256 $reframeworkDinput8Sha256
+        $reframeworkMissing = -not (Ensure-LtReframeworkDll -InstallDir $installDir -AppID $AppID)
     }
     if ($englishOnlyGames -contains $AppID -and $manifestPath -and (Test-Path -LiteralPath $manifestPath)) {
         Write-Host "`n[*] Checking the game language in Steam..." -ForegroundColor Cyan
@@ -1621,6 +1674,9 @@ else {
             $issues += "Game with AppID $AppID is still downloading/installing/updating in Steam$progressText. Wait until Steam shows it as fully installed (not 'Queued', 'Downloading', or 'Updating'), then run the validation again."
         }
     }
+}
+if ($reframeworkMissing) {
+    $issues += "This game needs REFramework's dinput8.dll in its folder or it crashes when you start a new game, and the download did not finish. Check your internet connection, then run the validation again."
 }
 if (-not $updateBlocked) {
     $issues += "Windows Update is not disabled. Please disable it using WUB: https://www.sordum.org/9470/windows-update-blocker-v1-8/"
