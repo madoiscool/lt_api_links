@@ -777,6 +777,183 @@ function Ensure-LtReframeworkDll {
     }
 }
 
+$bstReleaseSources = @(
+    "https://luastools.xyz/ost/latest",
+    "https://api.github.com/repos/madoiscool/BetterSteamTools/releases/latest"
+)
+$bstEngineFiles = @("dwmapi.dll", "xinput1_4.dll", "OpenSteamTool.dll")
+
+function Get-LtFileText {
+    param([string]$Path)
+    try { return [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Path)) } catch { return $null }
+}
+
+function Test-LtBstEngine {
+    # True when Steam has the BetterSteamTools engine: OpenSteamTool.dll plus both
+    # proxies, the proxies are OpenSteamTool's (SteamTools uses the same names), and
+    # dwmapi.dll is not the old 1.4.8 one that stops the current Steam from starting.
+    param([string]$SteamRoot)
+    if (-not (Test-Path -LiteralPath (Join-Path $SteamRoot "OpenSteamTool.dll"))) { return $false }
+    foreach ($p in @("dwmapi.dll", "xinput1_4.dll")) {
+        $txt = Get-LtFileText -Path (Join-Path $SteamRoot $p)
+        if (-not $txt -or -not $txt.Contains("OpenSteamTool")) { return $false }
+        if ($p -eq "dwmapi.dll" -and $txt.Contains("DWMAPI.DwmSetWindowAttribute")) { return $false }
+    }
+    return $true
+}
+
+function Set-LtBstToml {
+    param([string]$SteamRoot)
+    $path = Join-Path $SteamRoot "opensteamtool.toml"
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    if (-not (Test-Path -LiteralPath $path)) {
+        $toml = "[manifest]`nurl = `"opensteamtool`"`n`n[stats]`nenable_api = true`n`n[lua]`npaths = [`"config/stplug-in`"]`n"
+        [IO.File]::WriteAllText($path, $toml, $utf8)
+        return
+    }
+    $content = [IO.File]::ReadAllText($path)
+    if ($content -match "stplug-in") { return }
+    [IO.File]::WriteAllText("$path.tokeer.bak", $content, $utf8)
+    if ($content -match "(?im)^\s*\[lua\]") {
+        if ($content -match "(?im)^\s*paths\s*=\s*\[") {
+            $content = ([regex]"(?im)^(\s*paths\s*=\s*\[)").Replace($content, '$1"config/stplug-in", ', 1)
+        }
+        else {
+            $content = ([regex]"(?im)^(\s*\[lua\][^\n]*\n)").Replace($content, "`$1paths = [`"config/stplug-in`"]`n", 1)
+        }
+    }
+    else {
+        $content = $content.TrimEnd() + "`n`n[lua]`npaths = [`"config/stplug-in`"]`n"
+    }
+    [IO.File]::WriteAllText($path, $content, $utf8)
+}
+
+function Install-LtBstEngine {
+    # Same files and steps as the TokeerDRM app's engine setup: latest
+    # BetterSteamTools Release zip, mirror first, then GitHub.
+    param([string]$SteamRoot)
+    $rel = $null
+    foreach ($src in $bstReleaseSources) {
+        try {
+            $r = Invoke-RestMethod -Uri $src -UserAgent "LuaTools" -TimeoutSec 20 -ErrorAction Stop
+            if ($r.tag_name -and $r.assets) { $rel = $r; break }
+        }
+        catch { }
+    }
+    if (-not $rel) {
+        Write-Host "    [!] Could not reach the BetterSteamTools release server." -ForegroundColor Red
+        return $false
+    }
+    $asset = @($rel.assets | Where-Object { $_.name -match "release" -and $_.name -like "*.zip" })[0]
+    if (-not $asset) {
+        Write-Host "    [!] The BetterSteamTools release has no Release zip." -ForegroundColor Red
+        return $false
+    }
+
+    Write-Host "    [*] Downloading $($asset.name)..." -ForegroundColor Cyan
+    $tmp = Join-Path $env:TEMP ("bst_" + [guid]::NewGuid().ToString("N") + ".zip")
+    $files = @{}
+    try {
+        $old = $ProgressPreference; $ProgressPreference = "SilentlyContinue"
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $tmp -UserAgent "LuaTools" -TimeoutSec 180 -ErrorAction Stop
+        }
+        finally { $ProgressPreference = $old }
+        if ("$($asset.digest)" -match "^sha256:([0-9a-fA-F]{64})$") {
+            if ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash -ne $Matches[1].ToUpper()) {
+                Write-Host "    [!] The download was damaged (checksum did not match)." -ForegroundColor Red
+                return $false
+            }
+        }
+        Add-Type -AssemblyName System.IO.Compression -ErrorAction SilentlyContinue
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($tmp)
+        try {
+            foreach ($e in $zip.Entries) {
+                $want = $bstEngineFiles | Where-Object { $_ -ieq $e.Name }
+                if (-not $want -or $files.ContainsKey($want)) { continue }
+                $s = $e.Open(); $ms = New-Object System.IO.MemoryStream
+                try { $s.CopyTo($ms); $files[$want] = $ms.ToArray() } finally { $s.Dispose(); $ms.Dispose() }
+            }
+        }
+        finally { $zip.Dispose() }
+    }
+    catch {
+        Write-Host "    [!] Download failed: $($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    }
+    finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+
+    if ($files.Count -ne $bstEngineFiles.Count) {
+        Write-Host "    [!] The BetterSteamTools zip is missing engine files." -ForegroundColor Red
+        return $false
+    }
+    if ([Text.Encoding]::ASCII.GetString($files["dwmapi.dll"]).Contains("DWMAPI.DwmSetWindowAttribute")) {
+        Write-Host "    [!] The BetterSteamTools zip has the old dwmapi.dll." -ForegroundColor Red
+        return $false
+    }
+
+    $steamWasRunning = [bool](Get-Process -Name "steam" -ErrorAction SilentlyContinue)
+    if ($steamWasRunning) {
+        Write-Host "    [*] Closing Steam to install the engine..." -ForegroundColor DarkGray
+        Stop-LtSteam -SteamRoot $SteamRoot
+        if (Get-Process -Name "steam" -ErrorAction SilentlyContinue) {
+            Write-Host "    [!] Steam would not close. Close it from the tray and run this again." -ForegroundColor Red
+            return $false
+        }
+    }
+
+    try { Add-MpPreference -ExclusionPath $SteamRoot -ErrorAction Stop } catch { }
+
+    $backup = Join-Path $SteamRoot "tokeer-engine-backup"
+    try {
+        New-Item -ItemType Directory -Path $backup -Force | Out-Null
+        foreach ($f in @("dwmapi.dll", "xinput1_4.dll", "mktl.dll", "cloud_redirect.dll", "hid.dll", "OpenSteamTool.dll", "opensteamtool.toml")) {
+            $p = Join-Path $SteamRoot $f
+            if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $backup $f) -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    catch { }
+
+    $ok = $true
+    try {
+        foreach ($name in $bstEngineFiles) {
+            [IO.File]::WriteAllBytes((Join-Path $SteamRoot $name), $files[$name])
+        }
+        foreach ($f in @("mktl.dll", "cloud_redirect.dll", "LumaCore.dll", "dwrite.dll")) {
+            $p = Join-Path $SteamRoot $f
+            if (Test-Path -LiteralPath $p) {
+                Remove-Item -LiteralPath "$p.bak" -Force -ErrorAction SilentlyContinue
+                Move-Item -LiteralPath $p -Destination "$p.bak" -Force -ErrorAction SilentlyContinue
+                Write-Host "    [+] Turned off $f (another engine)." -ForegroundColor Green
+            }
+        }
+        New-Item -ItemType Directory -Path (Join-Path $SteamRoot "config\stplug-in") -Force | Out-Null
+        Set-LtBstToml -SteamRoot $SteamRoot
+        $tag = "$($rel.tag_name)"
+        $core = $files["OpenSteamTool.dll"]
+        $sha = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($core) | ForEach-Object { $_.ToString("x2") })
+        $utf8 = New-Object System.Text.UTF8Encoding $false
+        [IO.File]::WriteAllText((Join-Path $SteamRoot ".tokeer_ost_version"), $tag, $utf8)
+        [IO.File]::WriteAllText((Join-Path $SteamRoot ".tokeer_ost_custom"), "${sha}:$($core.Length):$tag", $utf8)
+    }
+    catch {
+        Write-Host "    [!] Could not write the engine files: $($_.Exception.Message)" -ForegroundColor Red
+        $ok = $false
+    }
+
+    if ($ok) { $ok = Test-LtBstEngine -SteamRoot $SteamRoot }
+    if ($ok) { Write-Host "    [+] BetterSteamTools $($rel.tag_name) installed." -ForegroundColor Green }
+    if ($steamWasRunning) {
+        try {
+            Start-Process -FilePath (Join-Path $SteamRoot "steam.exe")
+            Write-Host "    [*] Started Steam again." -ForegroundColor DarkGray
+        }
+        catch { }
+    }
+    return $ok
+}
+
 # Show-LuaError — surface a hard-stop error BOTH in the console (status pane)
 # and as a blocking Windows popup in the user's face, because most users ignore
 # the scrolling console text. $Title is the popup caption, $Message is the body
@@ -1545,6 +1722,12 @@ else {
     Write-Host "    [+] Smart App Control is OFF or not present." -ForegroundColor Green
 }
 
+$reportData.OstAutoInstalled = $false
+if (-not $isForceGbe -and -not $isUnreleased -and -not (Test-LtBstEngine -SteamRoot $steamPath)) {
+    Write-Host "`n[*] BetterSteamTools is missing or out of date, setting it up now..." -ForegroundColor Cyan
+    $reportData.OstAutoInstalled = Install-LtBstEngine -SteamRoot $steamPath
+}
+
 # 4.9 Check OpenSteamTool (OST) — the engine that serves the registry/Denuvo ticket.
 # TokeerDRM codes only apply when OST is active, so we detect it the exact same way
 # the OST installer does and report it. (Reported only — the bot decides whether to
@@ -1596,7 +1779,7 @@ else {
 $ostOfficialActive = (Test-Path (Join-Path $steamPath "OpenSteamTool.dll")) -and $ostHijack
 if (-not $ostOfficialActive -and -not $isForceGbe -and -not $isUnreleased) {
     Show-LuaError -Title "Set up your activation engine first" -Message @"
-OpenSteamTool isn't installed, so activation can't continue.
+OpenSteamTool isn't installed and the automatic setup didn't finish, so activation can't continue.
 
 Set it up one of these two ways, then run this again:
 
