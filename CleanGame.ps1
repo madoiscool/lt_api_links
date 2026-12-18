@@ -99,14 +99,51 @@ function Get-InstalledDepots([string]$Text) {
     return $result
 }
 
+$script:depotKeys = @{}
 function Get-DepotKey([string]$Depot) {
+    if ($script:depotKeys.ContainsKey($Depot)) { return $script:depotKeys[$Depot] }
+    $key = ""
+    $pat = "addappid\(\s*$Depot\s*,\s*\d+\s*,\s*""([0-9a-fA-F]{64})"""
     foreach ($dir in @((Join-Path $steamPath 'config\stplug-in'), (Join-Path $steamPath 'config\lua'))) {
-        $lua = Join-Path $dir "$AppID.lua"
-        if (-not (Test-Path -LiteralPath $lua)) { continue }
-        $m = [regex]::Match((Get-Content -LiteralPath $lua -Raw), "addappid\(\s*$Depot\s*,\s*\d+\s*,\s*""([0-9a-fA-F]{64})""")
-        if ($m.Success) { return $m.Groups[1].Value }
+        if ($key -or -not (Test-Path -LiteralPath $dir)) { continue }
+        $own = Join-Path $dir "$AppID.lua"
+        $luas = @()
+        if (Test-Path -LiteralPath $own) { $luas += $own }
+        $luas += @(Get-ChildItem -LiteralPath $dir -Filter '*.lua' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName } | Where-Object { $_ -ne $own })
+        foreach ($lua in $luas) {
+            $m = [regex]::Match("$(Get-Content -LiteralPath $lua -Raw -ErrorAction SilentlyContinue)", $pat)
+            if ($m.Success) { $key = $m.Groups[1].Value; break }
+        }
     }
-    return ""
+    if (-not $key) {
+        $cfg = Join-Path $steamPath 'config\config.vdf'
+        if (Test-Path -LiteralPath $cfg) {
+            $m = [regex]::Match("$(Get-Content -LiteralPath $cfg -Raw -ErrorAction SilentlyContinue)", """$Depot""\s*\{\s*""DecryptionKey""\s*""([0-9a-fA-F]{64})""")
+            if ($m.Success) { $key = $m.Groups[1].Value }
+        }
+    }
+    $script:depotKeys[$Depot] = $key
+    return $key
+}
+
+function Get-RemoteManifest([string]$Depot, [string]$Gid) {
+    $dir = Join-Path $env:LOCALAPPDATA "LuaTools\manifest-vault\$AppID"
+    $out = Join-Path $dir "$Depot`_$Gid.manifest"
+    foreach ($url in @("https://manifest.luastools.xyz/m/$Depot/$Gid", "https://raw.githubusercontent.com/qwe213312/k25FCdfEOoEJ42S6/main/$Depot`_$Gid.manifest")) {
+        try {
+            $wc = New-Object System.Net.WebClient
+            $wc.Headers.Add('User-Agent', 'OpenSteamTool')
+            $b = $wc.DownloadData($url)
+            $zip = $b.Length -gt 4 -and $b[0] -eq 0x50 -and $b[1] -eq 0x4B
+            $raw = $b.Length -gt 8 -and [BitConverter]::ToUInt32($b, 0) -eq 0x71F617D0
+            if (-not ($zip -or $raw)) { continue }
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+            [System.IO.File]::WriteAllBytes($out, $b)
+            return $out
+        }
+        catch {}
+    }
+    return $null
 }
 
 function Read-ManifestFiles([string]$Path, [string]$KeyHex, [string]$Depot) {
@@ -226,9 +263,11 @@ foreach ($depot in $depots.Keys) {
         $p = Join-Path $d "$depot`_$($depots[$depot]).manifest"
         if (Test-Path -LiteralPath $p) { $file = $p; break }
     }
+    if (-not $file) { $file = Get-RemoteManifest $depot $depots[$depot] }
     $list = if ($file) { Read-ManifestFiles $file (Get-DepotKey $depot) $depot } else { $null }
     if ($null -eq $list) {
-        Write-Host "[!] Couldn't read Steam's file list for depot $depot." -ForegroundColor Yellow
+        $why = if (-not $file) { "it isn't on this PC" } elseif (-not (Get-DepotKey $depot)) { "there's no key for it in the game's lua" } else { "it couldn't be read" }
+        Write-Host "[!] Couldn't read Steam's file list for depot $depot ($why)." -ForegroundColor Yellow
         $listOk = $false
         break
     }
@@ -244,6 +283,24 @@ if ($running.Count -gt 0) {
     $running | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 3
 }
+
+# Fixes often leave their files read-only, and Steam then fails with "Disk write
+# failure" when it tries to put the originals back.
+$readOnly = 0
+try {
+    foreach ($full in [System.IO.Directory]::EnumerateFiles($installDir, '*', [System.IO.SearchOption]::AllDirectories)) {
+        try {
+            $a = [System.IO.File]::GetAttributes($full)
+            if (($a -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                [System.IO.File]::SetAttributes($full, ($a -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+                $readOnly++
+            }
+        }
+        catch {}
+    }
+}
+catch {}
+if ($readOnly -gt 0) { Write-Host "[+] Cleared the read-only flag on $readOnly file(s) so Steam can replace them." -ForegroundColor Green }
 
 # Size for everything, SHA-1 only for exes, dlls and small files. Config files
 # the game writes to itself (settings) are left alone.
@@ -310,9 +367,92 @@ if ($listOk) {
             foreach ($rel in $changed) { $foreign.Add($rel) }
         }
     }
+    $cleanMsg = "No extra or changed files in the game folder."
+}
+else {
+    # No file list, so look for the files cracks and fixes leave behind: their
+    # own dlls and configs by name, and any exe or dll that loads one of them.
+    # Steam's check below puts back anything moved out that belongs to the game.
+    Write-Host "[!] Without Steam's file list only crack and fix files can be found. Looking for them now..." -ForegroundColor Yellow
+    $crackNames = @(
+        'steam_api_o.dll', 'steam_api64_o.dll', 'cream_api.ini', 'steamclient_loader.exe', 'steamclient_loader_x64.exe',
+        'codex.cfg', 'codex64.dll', '3dmgame.dll', 'ali213.ini', 'valve.ini', 'hlm.ini', 'denuvo.dll', 'unsteam.ini',
+        'unsteam.dll', 'cirno.dll', 'cirno.ini', 'cracksteam_api64.dll', 'voices38.dll', 'SimpleSvm.sys', 'hyperkd.sys',
+        'hyperhv.dll', 'hyperevade.dll', 'hyperlog.dll', 'hyperlog.inf', 'kdserial.dll', 'hypervisor-launcher.exe',
+        'nojavelin.dll', 'VBS.cmd', 'ColdClientLoader.ini', 'OnlineFix.ini', 'OnlineFix64.dll', 'steam_emu.ini'
+    )
+    $crackImports = @('voices38.dll', 'steam_api_o.dll', 'steam_api64_o.dll', 'codex64.dll', '3dmgame.dll', 'unsteam.dll',
+        'cirno.dll', 'cracksteam_api64.dll', 'hyperhv.dll', 'nojavelin.dll', 'OnlineFix64.dll')
+    if (-not ('LtScan' -as [type])) {
+        try {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
 
+public static class LtScan
+{
+    public static string Find(string path, string[] words)
+    {
+        byte[][] w = new byte[words.Length][];
+        int longest = 1;
+        for (int i = 0; i < words.Length; i++)
+        {
+            w[i] = Encoding.ASCII.GetBytes(words[i].ToLowerInvariant());
+            longest = Math.Max(longest, w[i].Length);
+        }
+        byte[] buf = new byte[(1 << 20) + longest];
+        int keep = 0, read;
+        using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 16))
+        {
+            while ((read = fs.Read(buf, keep, buf.Length - keep)) > 0)
+            {
+                int len = keep + read;
+                for (int i = 0; i < len; i++)
+                {
+                    int c = buf[i] | 0x20;
+                    for (int k = 0; k < w.Length; k++)
+                    {
+                        byte[] x = w[k];
+                        if (c != x[0] || i + x.Length > len) continue;
+                        int j = 1;
+                        while (j < x.Length && (buf[i + j] == x[j] || (buf[i + j] | 0x20) == x[j])) j++;
+                        if (j == x.Length) return words[k];
+                    }
+                }
+                keep = Math.Min(longest - 1, len);
+                Array.Copy(buf, len - keep, buf, 0, keep);
+            }
+        }
+        return null;
+    }
+}
+'@
+        }
+        catch {}
+    }
+    $foreign = New-Object System.Collections.Generic.List[string]
+    foreach ($full in [System.IO.Directory]::EnumerateFiles($installDir, '*', [System.IO.SearchOption]::AllDirectories)) {
+        $rel = $full.Substring($installDir.Length + 1)
+        $leaf = [System.IO.Path]::GetFileName($full)
+        if ($crackNames -contains $leaf) { $foreign.Add($rel); continue }
+        if ($leaf -notmatch '(?i)\.(exe|dll)$' -or -not ('LtScan' -as [type])) { continue }
+        try {
+            if ((New-Object System.IO.FileInfo($full)).Length -gt 2GB) { continue }
+            $hit = [LtScan]::Find($full, $crackImports)
+            if ($hit -and $hit -ine $leaf) {
+                Write-Host "    $rel loads $hit, so it was changed by a fix" -ForegroundColor DarkGray
+                $foreign.Add($rel)
+            }
+        }
+        catch {}
+    }
+    $cleanMsg = "No crack or fix files found in the game folder."
+}
+
+if ($null -ne $foreign) {
     if ($foreign.Count -eq 0) {
-        Write-Host "[+] No extra or changed files in the game folder." -ForegroundColor Green
+        Write-Host "[+] $cleanMsg" -ForegroundColor Green
     }
     else {
         $backup = Join-Path $env:LOCALAPPDATA ("LuaTools\removed\$AppID\" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -332,7 +472,7 @@ if ($listOk) {
         }
         if ($moved -gt $shown) { Write-Host "    ...and $($moved - $shown) more" -ForegroundColor DarkGray }
 
-        $dirs = @([System.IO.Directory]::EnumerateDirectories($installDir, '*', [System.IO.SearchOption]::AllDirectories)) | Sort-Object { $_.Length } -Descending
+        $dirs = if (-not $listOk) { @() } else { @([System.IO.Directory]::EnumerateDirectories($installDir, '*', [System.IO.SearchOption]::AllDirectories)) | Sort-Object { $_.Length } -Descending }
         foreach ($d in $dirs) {
             $relDir = $d.Substring($installDir.Length + 1)
             if (($expected.ContainsKey($relDir) -and $expected[$relDir].Dir) -or "$relDir\" -match $saveDir) { continue }
@@ -351,9 +491,6 @@ if ($listOk) {
             foreach ($f in ($failed | Select-Object -First 15)) { Write-Host "    - $f" -ForegroundColor Yellow }
         }
     }
-}
-else {
-    Write-Host "[!] Skipping the extra-file cleanup. Steam will still put back any changed or missing game files." -ForegroundColor Yellow
 }
 
 # --- Steam puts the original files back --------------------------------------
@@ -436,7 +573,22 @@ elseif (-not $done) {
 }
 elseif ($result -and $result -ne 'No Error') {
     Write-Host "[!] Steam finished the check with an error: $result" -ForegroundColor Yellow
-    Write-Host "    Look at the game's page in Steam. If it shows an error, send a screenshot of it in your ticket." -ForegroundColor Yellow
+    if ($result -match '(?i)disk write') {
+        $cfa = $null
+        try { $cfa = (Get-MpPreference -ErrorAction Stop).EnableControlledFolderAccess } catch {}
+        if ($cfa -eq 1) {
+            Write-Host "    Windows Security's Controlled folder access is on and is stopping Steam from writing the game files." -ForegroundColor Yellow
+            Write-Host "    Open Windows Security, Virus & threat protection, Ransomware protection, and allow steam.exe (or turn it off), then verify the game in Steam." -ForegroundColor Yellow
+        }
+        else {
+            $drive = [System.IO.Path]::GetPathRoot($installDir).TrimEnd('\')
+            Write-Host "    Close anything that could have the game's files open, then verify the game in Steam again." -ForegroundColor Yellow
+            Write-Host "    If it fails the same way, check the drive for errors: chkdsk $drive /scan" -ForegroundColor Yellow
+        }
+    }
+    else {
+        Write-Host "    Look at the game's page in Steam. If it shows an error, send a screenshot of it in your ticket." -ForegroundColor Yellow
+    }
 }
 else {
     Write-Host "[+] Steam finished. The game files are back to the originals." -ForegroundColor Green
