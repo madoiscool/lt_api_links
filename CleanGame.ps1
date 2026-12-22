@@ -1,8 +1,9 @@
 # CleanGame.ps1
 # Staff send this from a ticket with /cleangame. It takes every file that isn't
 # part of the game out of the game folder (saves stay, and dinput8.dll on games
-# that need it), then has Steam verify the game so changed or missing files are
-# downloaded again. Removed files are kept in a backup folder, not deleted.
+# that need it), clears Steam's download cache, then has Steam verify the game so
+# changed or missing files are downloaded again. Removed files are kept in a
+# backup folder, not deleted.
 #
 # Vars set by the command: $AppID, optional $KeepDinput8 = 1
 
@@ -493,6 +494,37 @@ if ($null -ne $foreign) {
     }
 }
 
+# --- Clear Steam's download cache --------------------------------------------
+# Same as the Clear Cache button in Settings, Downloads: it sets FlushConfig and
+# restarts Steam, and Steam clears the cache while it starts.
+Write-Host ""
+Write-Host "[*] Clearing Steam's download cache. Steam restarts by itself..." -ForegroundColor Cyan
+$steamExe = Join-Path $steamPath 'steam.exe'
+$infoFile = Join-Path $steamPath 'appcache\appinfo.vdf'
+if (Get-Process -Name 'steam' -ErrorAction SilentlyContinue) {
+    try { Start-Process -FilePath $steamExe -ArgumentList '-shutdown' } catch {}
+    for ($i = 0; $i -lt 30 -and (Get-Process -Name 'steam' -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
+    if (Get-Process -Name 'steam' -ErrorAction SilentlyContinue) { Stop-Process -Name 'steam' -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2 }
+}
+$infoBefore = (Get-Item -LiteralPath $infoFile -ErrorAction SilentlyContinue).LastWriteTimeUtc
+try { New-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -Name 'FlushConfig' -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null } catch {}
+# Through explorer, so Steam doesn't end up running as administrator.
+try { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$steamExe`"" } catch {}
+for ($i = 0; $i -lt 15 -and -not (Get-Process -Name 'steam' -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
+if (-not (Get-Process -Name 'steam' -ErrorAction SilentlyContinue)) { try { Start-Process -FilePath $steamExe } catch {} }
+
+Write-Host "    If Steam asks you to sign in, do that now. This carries on by itself after." -ForegroundColor Yellow
+# Steam writes appinfo.vdf again once it's signed in. A check started before that fails.
+$until = (Get-Date).AddMinutes(10)
+$ready = $false
+while (-not $ready -and (Get-Date) -lt $until) {
+    Start-Sleep -Seconds 2
+    $infoNow = (Get-Item -LiteralPath $infoFile -ErrorAction SilentlyContinue).LastWriteTimeUtc
+    $ready = $infoNow -and $infoNow -ne $infoBefore
+}
+if ($ready) { Start-Sleep -Seconds 5; Write-Host "[+] Cache cleared, Steam is back." -ForegroundColor Green }
+else { Write-Host "[!] Steam is taking long to start. Make sure you're signed in to it." -ForegroundColor Yellow }
+
 # --- Steam puts the original files back --------------------------------------
 Write-Host ""
 Write-Host "[*] Asking Steam to verify the game and download the original files..." -ForegroundColor Cyan
@@ -534,6 +566,7 @@ try { Start-Process "steam://validate/$AppID" } catch { Stop-Clean "Couldn't sta
 
 $started = $false
 $done = $false
+$retries = 0
 $result = $null
 $sawBusy = $false
 $startBy = (Get-Date).AddSeconds(120)
@@ -543,6 +576,16 @@ while ((Get-Date) -lt $deadline) {
         if ($line -match 'Running Update|Verifying|Update Running|Update Queued') { $started = $true }
         if ($line -match 'scheduler finished.*\(result ([^,]+)') { $started = $true; $done = $true; $result = $Matches[1].Trim() }
         elseif ($started -and $line -match 'App update changed : None') { $done = $true }
+    }
+    if ($done -and $result -match '(?i)invalid content config|no connection' -and $retries -lt 2) {
+        # Steam is still loading the game's info after the restart.
+        $retries++
+        $started = $false; $done = $false; $result = $null; $sawBusy = $false
+        Start-Sleep -Seconds 15
+        $acfBefore = (Get-Item -LiteralPath $acf).LastWriteTimeUtc
+        $startBy = (Get-Date).AddSeconds(120)
+        try { Start-Process "steam://validate/$AppID" } catch {}
+        continue
     }
     if ($done) { break }
 
