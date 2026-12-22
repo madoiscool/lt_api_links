@@ -500,13 +500,12 @@ if ($null -ne $foreign) {
 Write-Host ""
 Write-Host "[*] Clearing Steam's download cache. Steam restarts by itself..." -ForegroundColor Cyan
 $steamExe = Join-Path $steamPath 'steam.exe'
-$infoFile = Join-Path $steamPath 'appcache\appinfo.vdf'
 if (Get-Process -Name 'steam' -ErrorAction SilentlyContinue) {
     try { Start-Process -FilePath $steamExe -ArgumentList '-shutdown' } catch {}
     for ($i = 0; $i -lt 30 -and (Get-Process -Name 'steam' -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
     if (Get-Process -Name 'steam' -ErrorAction SilentlyContinue) { Stop-Process -Name 'steam' -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2 }
 }
-$infoBefore = (Get-Item -LiteralPath $infoFile -ErrorAction SilentlyContinue).LastWriteTimeUtc
+$restartAt = [DateTime]::UtcNow
 try { New-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -Name 'FlushConfig' -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null } catch {}
 # Through explorer, so Steam doesn't end up running as administrator.
 try { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$steamExe`"" } catch {}
@@ -514,15 +513,25 @@ for ($i = 0; $i -lt 15 -and -not (Get-Process -Name 'steam' -ErrorAction Silentl
 if (-not (Get-Process -Name 'steam' -ErrorAction SilentlyContinue)) { try { Start-Process -FilePath $steamExe } catch {} }
 
 Write-Host "    If Steam asks you to sign in, do that now. This carries on by itself after." -ForegroundColor Yellow
-# Steam writes appinfo.vdf again once it's signed in. A check started before that fails.
+# Once it's signed in Steam downloads the game info again and saves it, in
+# appinfo.vdf or in an appinfo folder on newer versions. A check started before
+# that fails, but don't wait on it for longer than a minute after sign in.
 $until = (Get-Date).AddMinutes(10)
+$signedInAt = $null
 $ready = $false
 while (-not $ready -and (Get-Date) -lt $until) {
     Start-Sleep -Seconds 2
-    $infoNow = (Get-Item -LiteralPath $infoFile -ErrorAction SilentlyContinue).LastWriteTimeUtc
-    $ready = $infoNow -and $infoNow -ne $infoBefore
+    $info = @(Get-ChildItem -Path (Join-Path $steamPath 'appcache\appinfo*') -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.PSIsContainer) { Get-ChildItem -LiteralPath $_.FullName -File -Recurse -ErrorAction SilentlyContinue } else { $_ }
+    } | Where-Object { $_.LastWriteTimeUtc -gt $restartAt })
+    if ($info.Count -gt 0) { $ready = $true; break }
+    if (-not $signedInAt) {
+        $ap = Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam\ActiveProcess' -ErrorAction SilentlyContinue
+        if ($ap -and $ap.ActiveUser -ne 0 -and (Get-Process -Id $ap.pid -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'steam' })) { $signedInAt = Get-Date }
+    }
+    elseif ((Get-Date) -gt $signedInAt.AddSeconds(60)) { $ready = $true }
 }
-if ($ready) { Start-Sleep -Seconds 5; Write-Host "[+] Cache cleared, Steam is back." -ForegroundColor Green }
+if ($ready) { Start-Sleep -Seconds 10; Write-Host "[+] Cache cleared, Steam is back." -ForegroundColor Green }
 else { Write-Host "[!] Steam is taking long to start. Make sure you're signed in to it." -ForegroundColor Yellow }
 
 # --- Steam puts the original files back --------------------------------------
