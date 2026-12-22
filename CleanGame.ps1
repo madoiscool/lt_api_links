@@ -513,25 +513,17 @@ for ($i = 0; $i -lt 15 -and -not (Get-Process -Name 'steam' -ErrorAction Silentl
 if (-not (Get-Process -Name 'steam' -ErrorAction SilentlyContinue)) { try { Start-Process -FilePath $steamExe } catch {} }
 
 Write-Host "    If Steam asks you to sign in, do that now. This carries on by itself after." -ForegroundColor Yellow
-# Once it's signed in Steam downloads the game info again and saves it, in
-# appinfo.vdf or in an appinfo folder on newer versions. A check started before
-# that fails, but don't wait on it for longer than a minute after sign in.
+# Go on the moment Steam is signed in. New app info on disk means the same, for
+# when PowerShell runs as another Windows user and can't see the sign in.
 $until = (Get-Date).AddMinutes(10)
-$signedInAt = $null
 $ready = $false
 while (-not $ready -and (Get-Date) -lt $until) {
-    Start-Sleep -Seconds 2
-    $info = @(Get-ChildItem -Path (Join-Path $steamPath 'appcache\appinfo*') -ErrorAction SilentlyContinue | ForEach-Object {
-        if ($_.PSIsContainer) { Get-ChildItem -LiteralPath $_.FullName -File -Recurse -ErrorAction SilentlyContinue } else { $_ }
-    } | Where-Object { $_.LastWriteTimeUtc -gt $restartAt })
-    if ($info.Count -gt 0) { $ready = $true; break }
-    if (-not $signedInAt) {
-        $ap = Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam\ActiveProcess' -ErrorAction SilentlyContinue
-        if ($ap -and $ap.ActiveUser -ne 0 -and (Get-Process -Id $ap.pid -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'steam' })) { $signedInAt = Get-Date }
-    }
-    elseif ((Get-Date) -gt $signedInAt.AddSeconds(60)) { $ready = $true }
+    Start-Sleep -Milliseconds 500
+    $ap = Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam\ActiveProcess' -ErrorAction SilentlyContinue
+    if ($ap -and $ap.ActiveUser -ne 0 -and (Get-Process -Id $ap.pid -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'steam' })) { $ready = $true; break }
+    $ready = @(Get-ChildItem -Path (Join-Path $steamPath 'appcache\appinfo*') -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -gt $restartAt }).Count -gt 0
 }
-if ($ready) { Start-Sleep -Seconds 10; Write-Host "[+] Cache cleared, Steam is back." -ForegroundColor Green }
+if ($ready) { Write-Host "[+] Cache cleared, Steam is back." -ForegroundColor Green }
 else { Write-Host "[!] Steam is taking long to start. Make sure you're signed in to it." -ForegroundColor Yellow }
 
 # --- Steam puts the original files back --------------------------------------
@@ -576,25 +568,28 @@ try { Start-Process "steam://validate/$AppID" } catch { Stop-Clean "Couldn't sta
 $started = $false
 $done = $false
 $retries = 0
+$askAgain = (Get-Date).AddSeconds(5)
 $result = $null
 $sawBusy = $false
 $startBy = (Get-Date).AddSeconds(120)
 $deadline = (Get-Date).AddMinutes(90)
 while ((Get-Date) -lt $deadline) {
     foreach ($line in (Read-NewLogLines)) {
-        if ($line -match 'Running Update|Verifying|Update Running|Update Queued') { $started = $true }
+        if ($line -match 'Start validating|Running Update|Verifying|Update Running|Update Queued') { $started = $true }
         if ($line -match 'scheduler finished.*\(result ([^,]+)') { $started = $true; $done = $true; $result = $Matches[1].Trim() }
         elseif ($started -and $line -match 'App update changed : None') { $done = $true }
     }
-    if ($done -and $result -match '(?i)invalid content config|no connection' -and $retries -lt 2) {
-        # Steam is still loading the game's info after the restart.
+    # Right after a restart Steam can ignore the request or not have the game's
+    # info yet, so keep asking until the check really runs.
+    if ($done -and $result -match '(?i)invalid content config|no connection' -and $retries -lt 10) {
         $retries++
         $started = $false; $done = $false; $result = $null; $sawBusy = $false
-        Start-Sleep -Seconds 15
         $acfBefore = (Get-Item -LiteralPath $acf).LastWriteTimeUtc
-        $startBy = (Get-Date).AddSeconds(120)
+        $askAgain = (Get-Date).AddSeconds(3)
+    }
+    if (-not $started -and (Get-Date) -ge $askAgain) {
         try { Start-Process "steam://validate/$AppID" } catch {}
-        continue
+        $askAgain = (Get-Date).AddSeconds(5)
     }
     if ($done) { break }
 
@@ -603,7 +598,7 @@ while ((Get-Date) -lt $deadline) {
     if ($u -eq 1 -or ($f -ge 0 -and ($f -band $busy) -ne 0)) { $started = $true; $sawBusy = $true }
     $acfNow = (Get-Item -LiteralPath $acf -ErrorAction SilentlyContinue).LastWriteTimeUtc
     $idle = $u -ne 1 -and $f -ge 0 -and ($f -band 4) -ne 0 -and ($f -band $busy) -eq 0
-    if ($idle -and ($sawBusy -or ($acfNow -and $acfNow -gt $acfBefore))) { $started = $true; $done = $true; break }
+    if ($idle -and ($sawBusy -or ($started -and $acfNow -and $acfNow -gt $acfBefore))) { $started = $true; $done = $true; break }
 
     if (-not $started -and (Get-Date) -gt $startBy) { break }
     if (-not $saidChecking -and $started) {
