@@ -2,8 +2,8 @@
 # Staff send this from a ticket with /cleangame. It takes every file that isn't
 # part of the game out of the game folder (saves stay, and dinput8.dll on games
 # that need it), clears Steam's download cache, then has Steam verify the game so
-# changed or missing files are downloaded again. Removed files are kept in a
-# backup folder, not deleted.
+# changed or missing files are downloaded again. Removed files are deleted for
+# good, no copy is kept.
 #
 # Vars set by the command: $AppID, optional $KeepDinput8 = 1
 
@@ -322,8 +322,8 @@ function Test-FileChanged([string]$Full, [string]$Rel, $E) {
     return $false
 }
 
-# --- Move out everything that isn't part of the game -------------------------
-$moved = 0
+# --- Delete everything that isn't part of the game ----------------------------
+$deleted = 0
 if ($listOk) {
     Write-Host ""
     Write-Host "[*] Checking the game folder against Steam's file list ($($expected.Count) entries)..." -ForegroundColor Cyan
@@ -373,7 +373,7 @@ if ($listOk) {
 else {
     # No file list, so look for the files cracks and fixes leave behind: their
     # own dlls and configs by name, and any exe or dll that loads one of them.
-    # Steam's check below puts back anything moved out that belongs to the game.
+    # Steam's check below puts back anything deleted that belongs to the game.
     Write-Host "[!] Without Steam's file list only crack and fix files can be found. Looking for them now..." -ForegroundColor Yellow
     $crackNames = @(
         'steam_api_o.dll', 'steam_api64_o.dll', 'cream_api.ini', 'steamclient_loader.exe', 'steamclient_loader_x64.exe',
@@ -456,22 +456,18 @@ if ($null -ne $foreign) {
         Write-Host "[+] $cleanMsg" -ForegroundColor Green
     }
     else {
-        $backup = Join-Path $env:LOCALAPPDATA ("LuaTools\removed\$AppID\" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-        Write-Host "[*] Moving $($foreign.Count) file(s) out of the game folder:" -ForegroundColor Yellow
+        Write-Host "[*] Deleting $($foreign.Count) file(s) from the game folder:" -ForegroundColor Yellow
         $failed = New-Object System.Collections.Generic.List[string]
         $shown = 0
         foreach ($rel in $foreign) {
-            $dest = Join-Path $backup $rel
             try {
-                $parent = Split-Path -Parent $dest
-                if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-                Move-Item -LiteralPath (Join-Path $installDir $rel) -Destination $dest -Force -ErrorAction Stop
-                $moved++
+                Remove-Item -LiteralPath (Join-Path $installDir $rel) -Force -ErrorAction Stop
+                $deleted++
                 if ($shown -lt 60) { Write-Host "    - $rel" -ForegroundColor DarkGray; $shown++ }
             }
             catch { $failed.Add($rel) }
         }
-        if ($moved -gt $shown) { Write-Host "    ...and $($moved - $shown) more" -ForegroundColor DarkGray }
+        if ($deleted -gt $shown) { Write-Host "    ...and $($deleted - $shown) more" -ForegroundColor DarkGray }
 
         $dirs = if (-not $listOk) { @() } else { @([System.IO.Directory]::EnumerateDirectories($installDir, '*', [System.IO.SearchOption]::AllDirectories)) | Sort-Object { $_.Length } -Descending }
         foreach ($d in $dirs) {
@@ -483,15 +479,24 @@ if ($null -ne $foreign) {
             catch {}
         }
 
-        if ($moved -gt 0) {
-            Write-Host "[+] Removed $moved file(s). A copy is kept in:" -ForegroundColor Green
-            Write-Host "    $backup" -ForegroundColor DarkGray
+        if ($deleted -gt 0) {
+            Write-Host "[+] Deleted $deleted file(s)." -ForegroundColor Green
         }
         if ($failed.Count -gt 0) {
-            Write-Host "[!] Couldn't remove $($failed.Count) file(s), something still has them open:" -ForegroundColor Yellow
+            Write-Host "[!] Couldn't delete $($failed.Count) file(s), something still has them open:" -ForegroundColor Yellow
             foreach ($f in ($failed | Select-Object -First 15)) { Write-Host "    - $f" -ForegroundColor Yellow }
         }
     }
+}
+
+# Older versions of this script kept the files they took out in here.
+$oldCopies = Join-Path $env:LOCALAPPDATA 'LuaTools\removed'
+if (Test-Path -LiteralPath $oldCopies) {
+    try {
+        Remove-Item -LiteralPath $oldCopies -Recurse -Force -ErrorAction Stop
+        Write-Host "[+] Deleted the old copies from earlier cleanups." -ForegroundColor Green
+    }
+    catch { Write-Host "[!] Couldn't delete all the old copies in $oldCopies" -ForegroundColor Yellow }
 }
 
 # --- Clear Steam's download cache --------------------------------------------
@@ -1364,12 +1369,7 @@ function Repair-GameFile([string]$Rel) {
     finally { if ($fs) { $fs.Dispose() } }
     if ($err) { Remove-Part $tmp; return $err }
     try {
-        if (Test-Path -LiteralPath $dest) {
-            $old = Join-Path $script:repairBackup $Rel
-            $op = Split-Path -Parent $old
-            if (-not (Test-Path -LiteralPath $op)) { New-Item -ItemType Directory -Path $op -Force | Out-Null }
-            Move-Item -LiteralPath $dest -Destination $old -Force -ErrorAction Stop
-        }
+        if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force -ErrorAction Stop }
         Move-Item -LiteralPath $tmp -Destination $dest -Force -ErrorAction Stop
     }
     catch { Remove-Part $tmp; return $_.Exception.Message }
@@ -1412,7 +1412,6 @@ if ($listOk -and -not ($started -and -not $done)) {
         Write-Host "[*] Steam didn't put back $($broken.Count) file(s) ($(Format-Size $brokenBytes)). Downloading them from Steam's servers..." -ForegroundColor Yellow
         $script:cdnHosts = Get-CdnHosts
         $script:cdnIdx = 0
-        $script:repairBackup = if ($backup) { $backup } else { Join-Path $env:LOCALAPPDATA ("LuaTools\removed\$AppID\" + (Get-Date -Format 'yyyyMMdd-HHmmss')) }
         $fixed = 0
         $left = New-Object System.Collections.Generic.List[string]
         foreach ($rel in $broken) {
